@@ -1,33 +1,53 @@
-import AppKit
 import Darwin
 import Foundation
 import Security
 
 /// Resolves truncated `nettop` process names (15-char `MAXCOMLEN`) into full macOS app names,
 /// parent app groups, bundle identifiers, executable paths, working directories, and code-signing authorities.
+/// Thread-safe and free of AppKit calls so it can safely run on background parsing queues.
 public final class ProcessMetadataResolver: @unchecked Sendable {
     public static let shared = ProcessMetadataResolver()
 
+    private struct CacheKey: Hashable {
+        let pid: Int32
+        let rawName: String
+        let startTimeSeconds: UInt64
+    }
+
+    private struct CacheEntry {
+        let metadata: ProcessMetadata
+        let cachedAt: Date
+        let isComplete: Bool
+    }
+
     private let lock = NSLock()
-    private var cache: [Int32: ProcessMetadata] = [:]
+    private var cache: [CacheKey: CacheEntry] = [:]
 
     public init() {}
 
     public func resolve(pid: Int32, rawName: String) -> ProcessMetadata {
+        let startSec = processStartTime(for: pid)
+        let key = CacheKey(pid: pid, rawName: rawName, startTimeSeconds: startSec)
+        let now = Date()
+
         lock.lock()
-        if let cached = cache[pid] {
-            lock.unlock()
-            return cached
+        if let entry = cache[key] {
+            // Re-probe incomplete/transient entries after 15s; keep complete entries until PID exits/restarts
+            if entry.isComplete || now.timeIntervalSince(entry.cachedAt) < 15.0 {
+                lock.unlock()
+                return entry.metadata
+            }
         }
         lock.unlock()
 
         let metadata = computeMetadata(pid: pid, rawName: rawName)
+        let isComplete = metadata.executablePath != nil || metadata.signingIdentity != nil
 
         lock.lock()
-        if cache.count > 1024 {
+        if cache.count >= 512 {
             cache.removeAll(keepingCapacity: true)
         }
-        cache[pid] = metadata
+        cache[key] = CacheEntry(metadata: metadata, cachedAt: now, isComplete: isComplete)
         lock.unlock()
 
         return metadata
@@ -40,27 +60,18 @@ public final class ProcessMetadataResolver: @unchecked Sendable {
         var displayName = rawName
         var bundleID: String?
 
-        // 1. Check NSRunningApplication for GUI apps
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            if let localized = app.localizedName, !localized.isEmpty {
-                displayName = localized
-            }
-            bundleID = app.bundleIdentifier
-        } else if let execPath {
-            // 2. Recover full binary name from executable path (fixes nettop 15-char truncation)
+        if let execPath {
             let binaryName = URL(fileURLWithPath: execPath).lastPathComponent
             if !binaryName.isEmpty {
                 displayName = binaryName
             }
-            // Extract parent .app bundle if running inside a helper (e.g. Chrome Helper, Electron Helper)
-            if let appBundle = enclosingAppBundle(for: execPath) {
-                if let bundle = Bundle(url: appBundle) {
-                    bundleID = bundle.bundleIdentifier
-                    if let appName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-                        ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
-                       !appName.isEmpty {
-                        displayName = appName
-                    }
+            if let appBundle = enclosingAppBundle(for: execPath),
+               let bundle = Bundle(url: appBundle) {
+                bundleID = bundle.bundleIdentifier
+                if let appName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                    ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
+                   !appName.isEmpty {
+                    displayName = appName
                 }
             }
         }
@@ -81,6 +92,14 @@ public final class ProcessMetadataResolver: @unchecked Sendable {
             isAppleSigned: signing.isApple,
             iconSymbolFallback: fallbackSymbol
         )
+    }
+
+    private func processStartTime(for pid: Int32) -> UInt64 {
+        var bsdInfo = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.stride
+        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(size))
+        guard result == size else { return 0 }
+        return bsdInfo.pbi_start_tvsec
     }
 
     private func executablePath(for pid: Int32) -> String? {
@@ -161,7 +180,6 @@ public final class ProcessMetadataResolver: @unchecked Sendable {
         let lower = displayName.lowercased()
         let rawLower = rawName.lowercased()
 
-        // Friendly human-readable mappings for common Apple & third-party daemons
         if lower == "cloudd" || lower == "bird" || lower == "fileproviderd" || rawLower.hasPrefix("cloudd") {
             return "iCloud Drive"
         }

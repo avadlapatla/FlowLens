@@ -3,15 +3,13 @@ import FlowLensCore
 import SwiftUI
 
 struct MenuBarPopoverView: View {
-    @Bindable var store: FlowLensStore
+    let store: FlowLensStore
     let onOpenMainWindow: () -> Void
 
     var body: some View {
-        let snap = store.displayedSnapshot
         let maxAppRate = max(1024.0, store.topActiveProcesses.first?.totalBytesPerSec ?? 1024.0)
 
         VStack(alignment: .leading, spacing: 14) {
-            // Header
             HStack {
                 HStack(spacing: 8) {
                     FlowLensPrismMark(size: 20)
@@ -48,17 +46,17 @@ struct MenuBarPopoverView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(store.isPaused ? "Resume live stream" : "Pause live stream")
             }
 
-            // Hero Speed Strip + Sparkline
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 14) {
-                    Text("\(ByteRateFormatter.formatRate(snap.totalBytesInPerSec)) ↓")
+                    Text("\(store.displayedInRateText) ↓")
                         .font(.system(size: 17, weight: .bold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(FlowLensTheme.downloadCyan)
 
-                    Text("\(ByteRateFormatter.formatRate(snap.totalBytesOutPerSec)) ↑")
+                    Text("\(store.displayedOutRateText) ↑")
                         .font(.system(size: 17, weight: .bold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(FlowLensTheme.uploadAmber)
@@ -69,7 +67,6 @@ struct MenuBarPopoverView: View {
 
             Divider().overlay(FlowLensTheme.hairlineBorder)
 
-            // Top Active Apps
             VStack(alignment: .leading, spacing: 9) {
                 Text("TOP ACTIVE APPS")
                     .font(.system(size: 10, weight: .semibold))
@@ -83,51 +80,20 @@ struct MenuBarPopoverView: View {
                         .padding(.vertical, 6)
                 } else {
                     ForEach(store.topActiveProcesses.prefix(4)) { proc in
-                        let isUploadHeavy = proc.bytesOutPerSec > proc.bytesInPerSec * 1.25
-                        let accent = isUploadHeavy ? FlowLensTheme.uploadAmber : FlowLensTheme.downloadCyan
-                        let fillRatio = min(1.0, max(0.08, proc.totalBytesPerSec / maxAppRate))
-
-                        HStack(spacing: 9) {
-                            processIcon(proc)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(proc.metadata.groupName)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(FlowLensTheme.primaryText)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(
-                                        isUploadHeavy
-                                            ? "\(ByteRateFormatter.formatRate(proc.bytesOutPerSec)) ↑"
-                                            : "\(ByteRateFormatter.formatRate(proc.bytesInPerSec)) ↓"
-                                    )
-                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(accent)
-                                }
-
-                                GeometryReader { barGeo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule()
-                                            .fill(Color.white.opacity(0.08))
-                                        Capsule()
-                                            .fill(accent)
-                                            .frame(width: max(8, barGeo.size.width * fillRatio))
-                                            .shadow(color: accent.opacity(0.55), radius: 4)
-                                    }
-                                }
-                                .frame(height: 4)
-                            }
-                        }
+                        MenuBarAppRowView(
+                            name: proc.metadata.groupName,
+                            bundleIdentifier: proc.metadata.bundleIdentifier,
+                            executablePath: proc.metadata.executablePath,
+                            iconSymbol: proc.metadata.iconSymbolFallback,
+                            bytesInPerSec: proc.bytesInPerSec,
+                            bytesOutPerSec: proc.bytesOutPerSec,
+                            maxAppRate: maxAppRate
+                        )
                     }
                 }
             }
 
-            // Footer CTA
-            Button {
-                onOpenMainWindow()
-            } label: {
+            Button(action: onOpenMainWindow) {
                 HStack {
                     Text("Open FlowLens Canvas")
                         .font(.system(size: 12.5, weight: .medium))
@@ -155,27 +121,72 @@ struct MenuBarPopoverView: View {
         .background(FlowLensTheme.panelSurface)
         .preferredColorScheme(.dark)
     }
+}
 
-    @ViewBuilder
-    private func processIcon(_ proc: ProcessTrafficSummary) -> some View {
-        if let img = AppIconCache.shared.icon(
-            bundleIdentifier: proc.metadata.bundleIdentifier,
-            executablePath: proc.metadata.executablePath
-        ) {
-            Image(nsImage: img)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
+private struct MenuBarAppRowView: View {
+    let name: String
+    let bundleIdentifier: String?
+    let executablePath: String?
+    let iconSymbol: String
+    let bytesInPerSec: Double
+    let bytesOutPerSec: Double
+    let maxAppRate: Double
+
+    var body: some View {
+        let isUploadHeavy = bytesOutPerSec > bytesInPerSec * 1.25
+        let accent = isUploadHeavy ? FlowLensTheme.uploadAmber : FlowLensTheme.downloadCyan
+        let fillRatio = min(1.0, max(0.08, (bytesInPerSec + bytesOutPerSec) / maxAppRate))
+
+        HStack(spacing: 9) {
+            if let img = AppIconCache.shared.icon(
+                bundleIdentifier: bundleIdentifier,
+                executablePath: executablePath
+            ) {
+                Image(nsImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(FlowLensTheme.downloadCyan.opacity(0.15))
+                    Image(systemName: iconSymbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(FlowLensTheme.downloadCyan)
+                }
                 .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(FlowLensTheme.downloadCyan.opacity(0.15))
-                Image(systemName: proc.metadata.iconSymbolFallback)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(FlowLensTheme.downloadCyan)
             }
-            .frame(width: 24, height: 24)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(name)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(FlowLensTheme.primaryText)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(
+                        isUploadHeavy
+                            ? "\(ByteRateFormatter.formatRate(bytesOutPerSec)) ↑"
+                            : "\(ByteRateFormatter.formatRate(bytesInPerSec)) ↓"
+                    )
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(accent)
+                }
+
+                GeometryReader { barGeo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.08))
+                        Capsule()
+                            .fill(accent)
+                            .frame(width: max(8, barGeo.size.width * fillRatio))
+                            .shadow(color: accent.opacity(0.55), radius: 4)
+                    }
+                }
+                .frame(height: 4)
+            }
         }
     }
 }

@@ -6,7 +6,6 @@ struct ToolbarHeaderView: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            // Brand Mark
             HStack(spacing: 9) {
                 FlowLensPrismMark(size: 22)
                 Text("FlowLens")
@@ -16,110 +15,26 @@ struct ToolbarHeaderView: View {
 
             Spacer(minLength: 8)
 
-            // Mode Segmented Pill ("Flow" | "Local Ports")
-            HStack(spacing: 2) {
-                ForEach(ViewMode.allCases) { mode in
-                    Button {
-                        withAnimation(.spring(duration: 0.28, bounce: 0.15)) {
-                            store.viewMode = mode
-                        }
-                    } label: {
-                        Text(mode.rawValue)
-                            .font(.system(size: 12, weight: store.viewMode == mode ? .semibold : .medium))
-                            .foregroundStyle(store.viewMode == mode ? FlowLensTheme.primaryText : FlowLensTheme.secondaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(store.viewMode == mode ? Color.white.opacity(0.14) : Color.clear)
-                            )
+            ToolbarModeSwitcher(
+                selectedMode: store.viewMode,
+                onSelect: { mode in
+                    withAnimation(.spring(duration: 0.28, bounce: 0.15)) {
+                        store.setViewMode(mode)
                     }
-                    .buttonStyle(.plain)
                 }
-            }
-            .padding(3)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(FlowLensTheme.cardSurface.opacity(0.9))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(FlowLensTheme.hairlineBorder, lineWidth: 1)
-                    )
             )
 
             Spacer(minLength: 8)
 
-            // Search Field
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(FlowLensTheme.secondaryText)
-                TextField("Filter apps, ports, or hosts…", text: $store.searchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(FlowLensTheme.primaryText)
-                if !store.searchText.isEmpty {
-                    Button {
-                        store.searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(FlowLensTheme.secondaryText)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(width: 205)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(FlowLensTheme.cardSurface.opacity(0.9))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(FlowLensTheme.hairlineBorder, lineWidth: 1)
-                    )
+            ToolbarSearchField(text: $store.searchText)
+
+            ToolbarFilterMenu(
+                selectedPreset: store.filterPreset,
+                onSelect: { store.setFilterPreset($0) }
             )
 
-            // Filter Cycle Pill (Active Only / High Bandwidth / All)
-            Menu {
-                ForEach(FilterPreset.allCases) { preset in
-                    Button {
-                        store.filterPreset = preset
-                    } label: {
-                        if store.filterPreset == preset {
-                            Label(preset.rawValue, systemImage: "checkmark")
-                        } else {
-                            Text(preset.rawValue)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(store.filterPreset == .all ? FlowLensTheme.secondaryText : FlowLensTheme.downloadCyan)
-                        .frame(width: 7, height: 7)
-                    Text(store.filterPreset.rawValue)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(FlowLensTheme.primaryText)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(FlowLensTheme.cardSurface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(FlowLensTheme.hairlineBorder, lineWidth: 1)
-                        )
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-
-            // Mock vs Live Toggle
             Button {
-                store.isMockMode.toggle()
+                store.toggleMockMode()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: store.isMockMode ? "sparkles" : "waveform.path.ecg")
@@ -146,9 +61,8 @@ struct ToolbarHeaderView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("Toggle between real macOS nettop traffic and simulated Mock Data Mode (⌘M)")
+            .help("Toggle between live macOS nettop traffic and simulated Mock mode (⌘M)")
 
-            // Pause / Resume Button
             Button {
                 store.togglePause()
             } label: {
@@ -169,10 +83,17 @@ struct ToolbarHeaderView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help(store.isPaused ? "Resume live capture (Space)" : "Pause & scrub history (Space)")
+            .accessibilityLabel(store.isPaused ? "Resume live stream" : "Pause live stream")
+            .help(store.isPaused ? "Resume live capture (⌘P)" : "Pause and scrub history (⌘P)")
 
-            // Live Throughput Summary Pill
-            liveStatusPill
+            ToolbarStatusPill(
+                viewMode: store.viewMode,
+                isPaused: store.isPaused,
+                isMockMode: store.isMockMode,
+                listeningCount: store.displayedListeningCount,
+                inRateText: store.displayedInRateText,
+                outRateText: store.displayedOutRateText
+            )
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -183,26 +104,148 @@ struct ToolbarHeaderView: View {
                 .frame(height: 1)
         }
     }
+}
 
-    @ViewBuilder
-    private var liveStatusPill: some View {
-        let snap = store.displayedSnapshot
+private struct ToolbarModeSwitcher: View {
+    let selectedMode: ViewMode
+    let onSelect: (ViewMode) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ViewMode.allCases) { mode in
+                Button {
+                    onSelect(mode)
+                } label: {
+                    Text(mode.rawValue)
+                        .font(.system(size: 12, weight: selectedMode == mode ? .semibold : .medium))
+                        .foregroundStyle(selectedMode == mode ? FlowLensTheme.primaryText : FlowLensTheme.secondaryText)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(selectedMode == mode ? Color.white.opacity(0.14) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(FlowLensTheme.cardSurface.opacity(0.9))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(FlowLensTheme.hairlineBorder, lineWidth: 1)
+                )
+        )
+    }
+}
+
+private struct ToolbarSearchField: View {
+    @Binding var text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(FlowLensTheme.secondaryText)
+            TextField("Filter apps, ports, or hosts…", text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(FlowLensTheme.primaryText)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(FlowLensTheme.secondaryText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear filter")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(width: 205)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(FlowLensTheme.cardSurface.opacity(0.9))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(FlowLensTheme.hairlineBorder, lineWidth: 1)
+                )
+        )
+    }
+}
+
+private struct ToolbarFilterMenu: View {
+    let selectedPreset: FilterPreset
+    let onSelect: (FilterPreset) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(FilterPreset.allCases) { preset in
+                Button {
+                    onSelect(preset)
+                } label: {
+                    if selectedPreset == preset {
+                        Label(preset.rawValue, systemImage: "checkmark")
+                    } else {
+                        Text(preset.rawValue)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(selectedPreset == .all ? FlowLensTheme.secondaryText : FlowLensTheme.downloadCyan)
+                    .frame(width: 7, height: 7)
+                Text(selectedPreset.rawValue)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(FlowLensTheme.primaryText)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(FlowLensTheme.cardSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(FlowLensTheme.hairlineBorder, lineWidth: 1)
+                    )
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+}
+
+private struct ToolbarStatusPill: View {
+    let viewMode: ViewMode
+    let isPaused: Bool
+    let isMockMode: Bool
+    let listeningCount: Int
+    let inRateText: String
+    let outRateText: String
+
+    var body: some View {
         HStack(spacing: 8) {
-            if store.viewMode == .localPorts {
-                Text("\(snap.listeningServiceCount) Listening · Loopback Active")
+            if viewMode == .localPorts {
+                Text("\(listeningCount) Listening · Local")
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(FlowLensTheme.secondaryText)
             } else {
-                Text(store.isPaused ? "Paused" : (store.isMockMode ? "Sim" : "Live"))
+                Text(isPaused ? "Paused" : (isMockMode ? "Sim" : "Live"))
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(store.isPaused ? FlowLensTheme.uploadAmber : FlowLensTheme.secondaryText)
+                    .foregroundStyle(isPaused ? FlowLensTheme.uploadAmber : FlowLensTheme.secondaryText)
                 Text("·")
                     .foregroundStyle(FlowLensTheme.tertiaryText)
-                Text("\(ByteRateFormatter.formatRate(snap.totalBytesInPerSec)) ↓")
+                Text("\(inRateText) ↓")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(FlowLensTheme.downloadCyan)
-                Text("\(ByteRateFormatter.formatRate(snap.totalBytesOutPerSec)) ↑")
+                Text("\(outRateText) ↑")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(FlowLensTheme.uploadAmber)

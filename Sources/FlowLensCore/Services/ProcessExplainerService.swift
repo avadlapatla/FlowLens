@@ -3,40 +3,53 @@ import Foundation
 import FoundationModels
 #endif
 
-/// Explains a selected process, port, or destination calmly and factually using verified local metadata
-/// plus Apple's on-device `FoundationModels` when available (with instant offline fallback).
+/// Explains a selected process, port, or destination using verified local facts first,
+/// falling back to Apple's on-device `FoundationModels` (`@Generable` structured output) for unknown entries.
 public actor ProcessExplainerService {
     private var cache: [String: ProcessExplanation] = [:]
+    private let maxCacheEntries = 256
 
     public init() {}
 
-    public func explain(node: FlowNode, process: ProcessTrafficSummary?) async -> ProcessExplanation {
+    public func explain(node: FlowNode, process: ProcessTrafficSummary?) async -> ProcessExplanation? {
         let cacheKey = "\(node.id)|\(node.isListening)|\(process?.metadata.executablePath ?? "")"
         if let cached = cache[cacheKey] {
             return cached
         }
 
-        // 1. Try on-device Apple FoundationModels enriched with verified local facts
-        if let llmExplanation = await generateOnDeviceExplanation(node: node, process: process) {
-            cache[cacheKey] = llmExplanation
-            return llmExplanation
-        }
-
-        // 2. Fallback to curated local daemon/port catalog
-        let primaryPort = process?.listeningPorts.first ?? node.relatedConnections.first?.remote.port ?? node.relatedConnections.first?.local.port
+        // 1. Check curated local daemon/port catalog first (instant, zero model wake-up)
+        let primaryPort = process?.listeningPorts.first
+            ?? node.relatedConnections.first?.remote.port
+            ?? node.relatedConnections.first?.local.port
         if let catalogHit = LocalKnowledgeBase.lookupProcess(
             name: node.title,
             rawName: process?.metadata.rawName,
             listeningPort: primaryPort
         ) {
-            cache[cacheKey] = catalogHit
+            storeInCache(catalogHit, forKey: cacheKey)
             return catalogHit
         }
 
-        // 3. Deterministic factual synthesis from verified local facts
+        // 2. Try on-device Apple FoundationModels for unfamiliar processes/destinations
+        if let llmExplanation = await generateOnDeviceExplanation(node: node, process: process) {
+            guard !Task.isCancelled else { return nil }
+            storeInCache(llmExplanation, forKey: cacheKey)
+            return llmExplanation
+        }
+
+        guard !Task.isCancelled else { return nil }
+
+        // 3. Deterministic factual synthesis from verified local metadata
         let fallback = synthesizeDeterministicExplanation(node: node, process: process)
-        cache[cacheKey] = fallback
+        storeInCache(fallback, forKey: cacheKey)
         return fallback
+    }
+
+    private func storeInCache(_ explanation: ProcessExplanation, forKey key: String) {
+        if cache.count >= maxCacheEntries {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = explanation
     }
 
     private func generateOnDeviceExplanation(
@@ -50,27 +63,31 @@ public actor ProcessExplainerService {
                 return nil
             }
 
-            let facts = buildVerifiedFactSheet(node: node, process: process)
+            let facts = buildSanitizedFactSheet(node: node, process: process)
             let instructions = """
-            You are FlowLens, a calm, factual macOS network visualizer assistant.
-            Explain in ONE concise, plain-English sentence (maximum 26 words) what this macOS process, port, or network destination typically does.
-            Rules:
-            - Be reassuring, neutral, and factual.
-            - NEVER claim traffic is malicious, suspicious, a threat, or recommend blocking it.
-            - Rely strictly on the verified metadata provided; do not invent details.
+            You summarize macOS processes, local ports, and network destinations for a read-only viewer.
+            Write one neutral, factual plain-English sentence using only the verified metadata provided.
+            Never claim traffic is malicious or suggest blocking it.
             """
 
             do {
                 let session = LanguageModelSession(instructions: instructions)
-                let response = try await session.respond(to: facts)
-                let text = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let response = try await session.respond(to: facts, generating: GeneratedProcessSummary.self)
+                let text = response.content.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { return nil }
                 return ProcessExplanation(
                     summary: text,
-                    category: node.isListening ? "Local Service" : (node.side == .destination ? "Network Destination" : "macOS App"),
-                    sourceBadge: "Local · On-Device AI"
+                    category: response.content.category.rawValue,
+                    sourceBadge: "Local · On-Device"
                 )
+            } catch is CancellationError {
+                return nil
             } catch {
+                if #available(macOS 27.0, *) {
+                    if error is LanguageModelError {
+                        return nil
+                    }
+                }
                 return nil
             }
         }
@@ -78,24 +95,36 @@ public actor ProcessExplainerService {
         return nil
     }
 
-    private func buildVerifiedFactSheet(node: FlowNode, process: ProcessTrafficSummary?) -> String {
+    private func buildSanitizedFactSheet(node: FlowNode, process: ProcessTrafficSummary?) -> String {
         var lines: [String] = []
-        lines.append("Name: \(node.title)")
-        lines.append("Role: \(node.side == .source ? "Mac process/app" : "Network destination")")
+        lines.append("Name: \(sanitize(node.title))")
+        lines.append("Role: \(node.side == .source ? "Mac process" : "Network destination")")
         if let meta = process?.metadata {
-            if let signing = meta.signingIdentity { lines.append("Code signature: \(signing)") }
-            if let bundleID = meta.bundleIdentifier { lines.append("Bundle ID: \(bundleID)") }
-            if let execPath = meta.executablePath { lines.append("Executable: \(execPath)") }
-            if let cwd = meta.shortWorkingDirectory { lines.append("Project directory: \(cwd)") }
+            if let signing = meta.signingIdentity { lines.append("Code signature: \(sanitize(signing))") }
+            if let bundleID = meta.bundleIdentifier { lines.append("Bundle ID: \(sanitize(bundleID))") }
+            if let execPath = meta.executablePath { lines.append("Executable: \(sanitize(execPath))") }
+            if let cwd = meta.shortWorkingDirectory { lines.append("Working directory: \(sanitize(cwd))") }
         }
         if let ports = process?.listeningPorts, !ports.isEmpty {
-            lines.append("Listening ports: \(ports.map { ":\($0)" }.joined(separator: ", "))")
+            lines.append("Listening ports: \(ports.prefix(5).map { ":\($0)" }.joined(separator: ", "))")
         }
-        let sampleHosts = Array(Set(node.relatedConnections.compactMap { $0.reverseHostname ?? $0.destinationOrg })).prefix(3)
-        if !sampleHosts.isEmpty {
-            lines.append("Observed destinations: \(sampleHosts.joined(separator: ", "))")
+        let orgs = Array(Set(node.relatedConnections.map(\.destinationOrg))).sorted().prefix(3)
+        if !orgs.isEmpty {
+            lines.append("Destination providers: \(orgs.map { sanitize($0) }.joined(separator: ", "))")
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Strips control characters/newlines and caps length so untrusted metadata cannot break prompt structure.
+    private func sanitize(_ value: String, maxLength: Int = 96) -> String {
+        let cleaned = value
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.count <= maxLength {
+            return cleaned
+        }
+        return String(cleaned.prefix(maxLength))
     }
 
     private func synthesizeDeterministicExplanation(
@@ -104,7 +133,7 @@ public actor ProcessExplainerService {
     ) -> ProcessExplanation {
         if node.side == .destination {
             return ProcessExplanation(
-                summary: "\(node.title) is receiving or serving network traffic for \(max(1, node.relatedProcessIDs.count)) active app\(node.relatedProcessIDs.count == 1 ? "" : "s") on your Mac.",
+                summary: "\(node.title) is exchanging network traffic with \(max(1, node.relatedProcessIDs.count)) active app\(node.relatedProcessIDs.count == 1 ? "" : "s") on this Mac.",
                 category: "Destination",
                 sourceBadge: "Local · Verified"
             )
@@ -137,3 +166,23 @@ public actor ProcessExplainerService {
         )
     }
 }
+
+#if canImport(FoundationModels)
+@available(macOS 26.0, *)
+@Generable
+private enum GeneratedProcessCategory: String {
+    case macOSApp = "macOS App"
+    case systemService = "System Service"
+    case localService = "Local Service"
+    case cloudSync = "Cloud Sync"
+    case destination = "Destination"
+}
+
+@available(macOS 26.0, *)
+@Generable
+private struct GeneratedProcessSummary {
+    @Guide(description: "One short factual sentence under 25 words")
+    let summary: String
+    let category: GeneratedProcessCategory
+}
+#endif

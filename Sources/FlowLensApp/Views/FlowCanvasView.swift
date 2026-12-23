@@ -10,7 +10,11 @@ struct FlowCanvasView: View {
     let onSelectNode: (String?) -> Void
     let onClearFocus: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
+
     @State private var hoveredNodeID: String?
+    @State private var baseZoomScale: CGFloat = 1.0
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize = .zero
@@ -18,6 +22,13 @@ struct FlowCanvasView: View {
     private let sourceColumnWidth: CGFloat = 216
     private let destColumnWidth: CGFloat = 216
     private let nodeHeight: CGFloat = 62
+
+    private var shouldPauseRibbonAnimation: Bool {
+        isPaused
+            || reduceMotion
+            || controlActiveState == .inactive
+            || graph.edges.isEmpty
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -44,7 +55,6 @@ struct FlowCanvasView: View {
             )
 
             ZStack {
-                // Deep obsidian optical backdrop with subtle ambient glow
                 FlowLensTheme.canvasBackground
                     .overlay {
                         RadialGradient(
@@ -63,16 +73,17 @@ struct FlowCanvasView: View {
                     }
 
                 if graph.sourceNodes.isEmpty {
-                    emptyCanvasState
+                    FlowCanvasEmptyState(viewMode: viewMode)
                 } else {
                     ZStack {
-                        // Layer 1: Luminous Animated Optical Ribbons (60fps Canvas + TimelineView)
-                        TimelineView(.animation(paused: isPaused)) { timeline in
-                            let elapsed = timeline.date.timeIntervalSinceReferenceDate
+                        // Layer 1: Optical Flow Ribbons (throttled to 30fps and paused when inactive/reduced-motion)
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: shouldPauseRibbonAnimation)) { timeline in
+                            let elapsed = shouldPauseRibbonAnimation ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
                             Canvas { context, _ in
                                 drawRibbons(
                                     context: context,
                                     elapsed: elapsed,
+                                    animatePulses: !shouldPauseRibbonAnimation,
                                     srcAnchorX: srcAnchorX,
                                     dstAnchorX: dstAnchorX,
                                     srcPositions: srcPositions,
@@ -81,8 +92,9 @@ struct FlowCanvasView: View {
                             }
                         }
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
 
-                        // Layer 2: Column Micro-Headers
+                        // Layer 2: Column Headers
                         Text(viewMode == .flow ? "YOUR APPS" : "LOCAL SERVICES")
                             .font(.system(size: 10.5, weight: .semibold))
                             .tracking(1.1)
@@ -95,8 +107,8 @@ struct FlowCanvasView: View {
                             .foregroundStyle(FlowLensTheme.secondaryText)
                             .position(x: dstAnchorX + 64, y: 24)
 
-                        // Layer 3: Mid-stream Protocol / State Pill Labels on top ribbons
-                        ForEach(graph.edges.filter { $0.label != nil }) { edge in
+                        // Layer 3: Pre-filtered Mid-Stream Labels
+                        ForEach(graph.labeledEdges) { edge in
                             if let sPos = srcPositions[edge.sourceID],
                                let dPos = dstPositions[edge.destinationID],
                                let label = edge.label {
@@ -118,14 +130,23 @@ struct FlowCanvasView: View {
                                     .opacity(dimmed ? 0.15 : 0.95)
                                     .position(x: midPoint.x, y: midPoint.y)
                                     .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
                             }
                         }
 
-                        // Layer 4: Interactive Source Node Cards (Left Column)
+                        // Layer 4: Source Node Cards
                         ForEach(graph.sourceNodes) { node in
                             if let pos = srcPositions[node.id] {
                                 FlowNodeCardView(
-                                    node: node,
+                                    title: node.title,
+                                    subtitle: node.subtitle,
+                                    secondaryBadge: node.secondaryBadge,
+                                    side: node.side,
+                                    bundleIdentifier: node.bundleIdentifier,
+                                    executablePath: node.executablePath,
+                                    iconSymbol: node.iconSymbol,
+                                    isListening: node.isListening,
+                                    dominantDirection: node.dominantDirection,
                                     isSelected: selectedNodeID == node.id,
                                     isHovered: hoveredNodeID == node.id,
                                     isDimmed: isNodeDimmed(node)
@@ -143,11 +164,19 @@ struct FlowCanvasView: View {
                             }
                         }
 
-                        // Layer 5: Interactive Destination Node Cards (Right Column)
+                        // Layer 5: Destination Node Cards
                         ForEach(graph.destinationNodes) { node in
                             if let pos = dstPositions[node.id] {
                                 FlowNodeCardView(
-                                    node: node,
+                                    title: node.title,
+                                    subtitle: node.subtitle,
+                                    secondaryBadge: node.secondaryBadge,
+                                    side: node.side,
+                                    bundleIdentifier: node.bundleIdentifier,
+                                    executablePath: node.executablePath,
+                                    iconSymbol: node.iconSymbol,
+                                    isListening: node.isListening,
+                                    dominantDirection: node.dominantDirection,
                                     isSelected: selectedNodeID == node.id,
                                     isHovered: hoveredNodeID == node.id,
                                     isDimmed: isNodeDimmed(node)
@@ -170,76 +199,33 @@ struct FlowCanvasView: View {
                     .animation(.spring(duration: 0.35, bounce: 0.1), value: graph.sourceNodes.map(\.id))
                 }
 
-                // Bottom-left subtle canvas HUD (Hidden idle count + Focus/Zoom controls)
-                VStack {
-                    Spacer()
-                    HStack(spacing: 8) {
-                        if graph.hiddenIdleCount > 0 {
-                            Text("+\(graph.hiddenIdleCount) quiet apps hidden")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(FlowLensTheme.secondaryText)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Capsule()
-                                        .fill(FlowLensTheme.panelSurface.opacity(0.82))
-                                        .overlay(Capsule().stroke(FlowLensTheme.hairlineBorder, lineWidth: 1))
-                                )
+                FlowCanvasHUD(
+                    hiddenIdleCount: graph.hiddenIdleCount,
+                    hasFocus: focusedNodeID != nil,
+                    isTransformed: abs(zoomScale - 1.0) > 0.02 || panOffset != .zero,
+                    onClearFocus: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            onClearFocus()
                         }
-
-                        if focusedNodeID != nil {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    onClearFocus()
-                                }
-                            } label: {
-                                Label("Clear Focus", systemImage: "eye")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(FlowLensTheme.downloadCyan)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule()
-                                            .fill(FlowLensTheme.downloadCyan.opacity(0.14))
-                                            .overlay(Capsule().stroke(FlowLensTheme.downloadCyan.opacity(0.35), lineWidth: 1))
-                                    )
-                            }
-                            .buttonStyle(.plain)
+                    },
+                    onResetView: {
+                        withAnimation(.spring(duration: 0.3)) {
+                            baseZoomScale = 1.0
+                            zoomScale = 1.0
+                            panOffset = .zero
+                            dragStartOffset = .zero
                         }
-
-                        if abs(zoomScale - 1.0) > 0.02 || panOffset != .zero {
-                            Button {
-                                withAnimation(.spring(duration: 0.3)) {
-                                    zoomScale = 1.0
-                                    panOffset = .zero
-                                    dragStartOffset = .zero
-                                }
-                            } label: {
-                                Label("Reset View", systemImage: "arrow.counterclockwise")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(FlowLensTheme.secondaryText)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule()
-                                            .fill(FlowLensTheme.panelSurface.opacity(0.85))
-                                            .overlay(Capsule().stroke(FlowLensTheme.hairlineBorder, lineWidth: 1))
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Spacer()
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 14)
-                }
+                )
             }
             .contentShape(Rectangle())
             .gesture(
                 MagnifyGesture()
                     .onChanged { value in
-                        zoomScale = min(2.0, max(0.65, value.magnification))
+                        zoomScale = min(2.0, max(0.65, baseZoomScale * value.magnification))
+                    }
+                    .onEnded { _ in
+                        baseZoomScale = zoomScale
                     }
             )
             .simultaneousGesture(
@@ -254,24 +240,6 @@ struct FlowCanvasView: View {
                         dragStartOffset = panOffset
                     }
             )
-        }
-    }
-
-    private var emptyCanvasState: some View {
-        VStack(spacing: 12) {
-            FlowLensPrismMark(size: 40)
-            Text(viewMode == .flow ? "No Active Traffic" : "No Matching Local Ports")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(FlowLensTheme.primaryText)
-            Text(
-                viewMode == .flow
-                    ? "Switch the filter to All Traffic or turn on Mock mode to preview sample flows."
-                    : "Start a local server (like node, vite, or postgres) or turn on Mock mode to view local ports."
-            )
-            .font(.system(size: 12.5))
-            .foregroundStyle(FlowLensTheme.secondaryText)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 340)
         }
     }
 
@@ -294,6 +262,7 @@ struct FlowCanvasView: View {
     private func drawRibbons(
         context: GraphicsContext,
         elapsed: TimeInterval,
+        animatePulses: Bool,
         srcAnchorX: CGFloat,
         dstAnchorX: CGFloat,
         srcPositions: [String: CGPoint],
@@ -337,7 +306,6 @@ struct FlowCanvasView: View {
                 endPoint: end
             )
 
-            // Outer soft optical bloom
             additiveContext.stroke(
                 path,
                 with: .linearGradient(
@@ -351,14 +319,12 @@ struct FlowCanvasView: View {
                 style: StrokeStyle(lineWidth: coreWidth * 2.5, lineCap: .round)
             )
 
-            // Core luminous ribbon
             additiveContext.stroke(
                 path,
                 with: gradient,
                 style: StrokeStyle(lineWidth: coreWidth, lineCap: .round)
             )
 
-            // Crisp bright inner filament
             if !dimmed {
                 additiveContext.stroke(
                     path,
@@ -366,29 +332,30 @@ struct FlowCanvasView: View {
                     style: StrokeStyle(lineWidth: max(1.0, coreWidth * 0.24), lineCap: .round)
                 )
 
-                // Gliding optical light pulse particles along active ribbons
-                let speed = 0.22 + edge.normalizedWeight * 0.48
-                let pulseCount = edge.normalizedWeight > 0.6 ? 2 : 1
-                let seed = Double(abs(edge.id.hashValue % 100)) / 100.0
+                if animatePulses {
+                    let speed = 0.22 + edge.normalizedWeight * 0.48
+                    let pulseCount = edge.normalizedWeight > 0.6 ? 2 : 1
+                    let seed = Double(abs(edge.id.hashValue % 100)) / 100.0
 
-                for i in 0..<pulseCount {
-                    var t = (elapsed * speed + seed + Double(i) * 0.5).truncatingRemainder(dividingBy: 1.0)
-                    if edge.direction == .download {
-                        t = 1.0 - t // Download flows from Destination -> App
+                    for i in 0..<pulseCount {
+                        var t = (elapsed * speed + seed + Double(i) * 0.5).truncatingRemainder(dividingBy: 1.0)
+                        if edge.direction == .download {
+                            t = 1.0 - t
+                        }
+                        let pt = cubicBezierPoint(t: CGFloat(t), p0: start, p1: c1, p2: c2, p3: end)
+                        let radius = CGFloat(2.2 + edge.normalizedWeight * 3.0)
+                        let halo = CGRect(x: pt.x - radius * 2.2, y: pt.y - radius * 2.2, width: radius * 4.4, height: radius * 4.4)
+                        let core = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+
+                        additiveContext.fill(
+                            Path(ellipseIn: halo),
+                            with: .color(startColor.opacity(0.32))
+                        )
+                        additiveContext.fill(
+                            Path(ellipseIn: core),
+                            with: .color(Color.white.opacity(0.85))
+                        )
                     }
-                    let pt = cubicBezierPoint(t: CGFloat(t), p0: start, p1: c1, p2: c2, p3: end)
-                    let radius = CGFloat(2.2 + edge.normalizedWeight * 3.0)
-                    let halo = CGRect(x: pt.x - radius * 2.2, y: pt.y - radius * 2.2, width: radius * 4.4, height: radius * 4.4)
-                    let core = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
-
-                    additiveContext.fill(
-                        Path(ellipseIn: halo),
-                        with: .color(startColor.opacity(0.32))
-                    )
-                    additiveContext.fill(
-                        Path(ellipseIn: core),
-                        with: .color(Color.white.opacity(0.85))
-                    )
                 }
             }
         }
@@ -414,8 +381,103 @@ struct FlowCanvasView: View {
     }
 }
 
+private struct FlowCanvasEmptyState: View {
+    let viewMode: ViewMode
+
+    var body: some View {
+        VStack(spacing: 12) {
+            FlowLensPrismMark(size: 40)
+            Text(viewMode == .flow ? "No Active Traffic" : "No Matching Local Ports")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(FlowLensTheme.primaryText)
+            Text(
+                viewMode == .flow
+                    ? "Switch the filter to All Traffic or turn on Mock mode to preview sample flows."
+                    : "Start a local server (like node, vite, or postgres) or turn on Mock mode to view local ports."
+            )
+            .font(.system(size: 12.5))
+            .foregroundStyle(FlowLensTheme.secondaryText)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 340)
+        }
+    }
+}
+
+private struct FlowCanvasHUD: View {
+    let hiddenIdleCount: Int
+    let hasFocus: Bool
+    let isTransformed: Bool
+    let onClearFocus: () -> Void
+    let onResetView: () -> Void
+
+    var body: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 8) {
+                if hiddenIdleCount > 0 {
+                    Text("+\(hiddenIdleCount) quiet apps hidden")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(FlowLensTheme.secondaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(FlowLensTheme.panelSurface.opacity(0.82))
+                                .overlay(Capsule().stroke(FlowLensTheme.hairlineBorder, lineWidth: 1))
+                        )
+                }
+
+                if hasFocus {
+                    Button(action: onClearFocus) {
+                        Label("Clear Focus", systemImage: "eye")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(FlowLensTheme.downloadCyan)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(FlowLensTheme.downloadCyan.opacity(0.14))
+                                    .overlay(Capsule().stroke(FlowLensTheme.downloadCyan.opacity(0.35), lineWidth: 1))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isTransformed {
+                    Button(action: onResetView) {
+                        Label("Reset View", systemImage: "arrow.counterclockwise")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(FlowLensTheme.secondaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(FlowLensTheme.panelSurface.opacity(0.85))
+                                    .overlay(Capsule().stroke(FlowLensTheme.hairlineBorder, lineWidth: 1))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 14)
+        }
+    }
+}
+
+/// Narrow-input node card view so SwiftUI skips re-evaluating unchanged cards.
 private struct FlowNodeCardView: View {
-    let node: FlowNode
+    let title: String
+    let subtitle: String
+    let secondaryBadge: String?
+    let side: GraphNodeSide
+    let bundleIdentifier: String?
+    let executablePath: String?
+    let iconSymbol: String
+    let isListening: Bool
+    let dominantDirection: FlowDirection
     let isSelected: Bool
     let isHovered: Bool
     let isDimmed: Bool
@@ -426,14 +488,14 @@ private struct FlowNodeCardView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(node.title)
+                    Text(title)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(FlowLensTheme.primaryText)
                         .lineLimit(1)
 
                     Spacer(minLength: 2)
 
-                    if let badge = node.secondaryBadge {
+                    if let badge = secondaryBadge {
                         HStack(spacing: 4) {
                             if badge == "LISTEN" {
                                 Circle()
@@ -453,7 +515,7 @@ private struct FlowNodeCardView: View {
                     }
                 }
 
-                Text(node.subtitle)
+                Text(subtitle)
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(subtitleColor)
@@ -479,13 +541,16 @@ private struct FlowNodeCardView: View {
         .opacity(isDimmed ? 0.22 : 1.0)
         .animation(.easeOut(duration: 0.18), value: isDimmed)
         .animation(.easeOut(duration: 0.15), value: isHovered)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(subtitle)")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
     private var subtitleColor: Color {
-        if node.isListening {
+        if isListening {
             return FlowLensTheme.secondaryText
         }
-        switch node.dominantDirection {
+        switch dominantDirection {
         case .upload: return FlowLensTheme.uploadAmber
         case .download: return FlowLensTheme.downloadCyan
         case .balanced: return FlowLensTheme.secondaryText
@@ -504,8 +569,8 @@ private struct FlowNodeCardView: View {
 
     @ViewBuilder
     private var nodeIcon: some View {
-        if node.side == .source,
-           let nsImage = AppIconCache.shared.icon(bundleIdentifier: node.bundleIdentifier, executablePath: node.executablePath) {
+        if side == .source,
+           let nsImage = AppIconCache.shared.icon(bundleIdentifier: bundleIdentifier, executablePath: executablePath) {
             Image(nsImage: nsImage)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
@@ -519,7 +584,7 @@ private struct FlowNodeCardView: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(iconTint.opacity(0.35), lineWidth: 0.8)
                     )
-                Image(systemName: node.iconSymbol)
+                Image(systemName: iconSymbol)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(iconTint)
             }
@@ -528,8 +593,8 @@ private struct FlowNodeCardView: View {
     }
 
     private var iconTint: Color {
-        if node.isListening { return FlowLensTheme.listenGreen }
-        switch node.dominantDirection {
+        if isListening { return FlowLensTheme.listenGreen }
+        switch dominantDirection {
         case .upload: return FlowLensTheme.uploadAmber
         case .download: return FlowLensTheme.downloadCyan
         case .balanced: return FlowLensTheme.secondaryText

@@ -146,6 +146,7 @@ public struct FlowGraph: Sendable, Equatable {
     public let sourceNodes: [FlowNode]
     public let destinationNodes: [FlowNode]
     public let edges: [FlowEdge]
+    public let labeledEdges: [FlowEdge]
     public let hiddenIdleCount: Int
     public let focusedNodeID: String?
 
@@ -159,6 +160,7 @@ public struct FlowGraph: Sendable, Equatable {
         self.sourceNodes = sourceNodes
         self.destinationNodes = destinationNodes
         self.edges = edges
+        self.labeledEdges = edges.filter { $0.label != nil }
         self.hiddenIdleCount = hiddenIdleCount
         self.focusedNodeID = focusedNodeID
     }

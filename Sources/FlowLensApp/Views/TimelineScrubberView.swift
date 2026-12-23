@@ -7,9 +7,6 @@ struct TimelineScrubberView: View {
     var body: some View {
         let count = store.snapshotHistory.count
         if count > 1 {
-            let currentIdx = store.scrubIndex ?? (count - 1)
-            let snap = store.snapshotHistory[min(max(0, currentIdx), count - 1)]
-
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
                     Circle()
@@ -21,23 +18,21 @@ struct TimelineScrubberView: View {
                 }
 
                 Slider(
-                    value: Binding(
-                        get: { Double(currentIdx) },
-                        set: { store.scrubIndex = Int($0.rounded()) }
-                    ),
+                    value: $store.scrubPosition,
                     in: 0...Double(count - 1),
                     step: 1
                 )
                 .tint(FlowLensTheme.downloadCyan)
                 .frame(maxWidth: 280)
+                .accessibilityLabel("Snapshot timeline")
 
-                Text(snap.timestamp, format: .dateTime.hour().minute().second())
+                Text(store.displayedTimestamp, format: .dateTime.hour().minute().second())
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(FlowLensTheme.secondaryText)
 
                 Button("Resume Live") {
-                    store.isPaused = false
+                    store.setPaused(false)
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .semibold))

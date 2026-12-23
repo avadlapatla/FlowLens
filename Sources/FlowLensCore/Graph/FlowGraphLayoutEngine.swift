@@ -1,10 +1,7 @@
 import Foundation
 
-/// Transforms a `NetworkSnapshot` into a calm, structured 3-column Sankey `FlowGraph`:
-/// `Source Column (Apps or Local Services)` -> `Luminous Ribbons` -> `Destination Column (Orgs or Local Bindings)`.
-///
-/// Prevents visual "hairball" clutter via Top-N ranking, organization roll-ups, "Other" bundling,
-/// idle-socket suppression, and click-to-focus progressive expansion.
+/// Transforms a `NetworkSnapshot` into a structured 3-column `FlowGraph`:
+/// `Source Column (Apps or Local Services)` -> `Ribbons` -> `Destination Column (Orgs or Local Bindings)`.
 public struct FlowGraphLayoutEngine: Sendable {
     public let maxSourceNodes: Int
     public let maxDestinationNodes: Int
@@ -46,7 +43,6 @@ public struct FlowGraphLayoutEngine: Sendable {
     ) -> FlowGraph {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        // Filter out purely local-only listening processes from Flow view unless they have remote connections
         var candidateProcesses: [ProcessTrafficSummary] = []
         var idleHidden = 0
 
@@ -100,10 +96,15 @@ public struct FlowGraphLayoutEngine: Sendable {
             )
         }
 
-        candidateProcesses.sort { $0.totalBytesPerSec > $1.totalBytesPerSec }
+        // Deterministic sort with alphabetical tie-breaker
+        candidateProcesses.sort { lhs, rhs in
+            if lhs.totalBytesPerSec != rhs.totalBytesPerSec {
+                return lhs.totalBytesPerSec > rhs.totalBytesPerSec
+            }
+            return lhs.metadata.groupName.localizedCaseInsensitiveCompare(rhs.metadata.groupName) == .orderedAscending
+        }
         let visibleProcs = Array(candidateProcesses.prefix(maxSourceNodes))
 
-        // Aggregate destinations by `Organization · Region`
         struct DestBucket {
             let id: String
             let title: String
@@ -164,8 +165,12 @@ public struct FlowGraphLayoutEngine: Sendable {
             }
         }
 
-        // Rank destinations; bundle overflow into "Other Destinations" if needed
-        let sortedDests = destBuckets.values.sorted { ($0.bytesIn + $0.bytesOut) > ($1.bytesIn + $1.bytesOut) }
+        let sortedDests = destBuckets.values.sorted { lhs, rhs in
+            let lRate = lhs.bytesIn + lhs.bytesOut
+            let rRate = rhs.bytesIn + rhs.bytesOut
+            if lRate != rRate { return lRate > rRate }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
         let keptDests = Array(sortedDests.prefix(maxDestinationNodes))
         let overflowDests = Array(sortedDests.dropFirst(maxDestinationNodes))
         let keptDestIDs = Set(keptDests.map(\.id))
@@ -187,7 +192,6 @@ public struct FlowGraphLayoutEngine: Sendable {
             finalDestBuckets.append(other)
         }
 
-        // Build source FlowNodes with evenly distributed normalizedY positions
         let sourceNodes: [FlowNode] = visibleProcs.enumerated().map { idx, proc in
             let ny = evenlySpacedY(index: idx, total: visibleProcs.count)
             let rateText = proc.bytesOutPerSec > proc.bytesInPerSec * 1.25
@@ -232,12 +236,11 @@ public struct FlowGraphLayoutEngine: Sendable {
                 connectionCount: bucket.connections.count,
                 isGroupOther: bucket.id == overflowID,
                 normalizedY: ny,
-                relatedProcessIDs: Array(bucket.processIDs),
+                relatedProcessIDs: Array(bucket.processIDs).sorted(),
                 relatedConnections: bucket.connections
             )
         }
 
-        // Collapse edges targeting overflow destinations into `dst:__other__`
         var mergedEdges: [String: (srcID: String, dstID: String, inRate: Double, outRate: Double, count: Int, label: String?)] = [:]
         for entry in pairTraffic.values {
             let targetID = keptDestIDs.contains(entry.destID) ? entry.destID : (overflowID ?? entry.destID)
@@ -250,11 +253,15 @@ public struct FlowGraphLayoutEngine: Sendable {
         }
 
         let maxRate = max(1024.0, mergedEdges.values.map { $0.inRate + $0.outRate }.max() ?? 1024.0)
-        let sortedEdgeValues = mergedEdges.values.sorted { ($0.inRate + $0.outRate) > ($1.inRate + $1.outRate) }
+        let sortedEdgeValues = mergedEdges.values.sorted { lhs, rhs in
+            let lRate = lhs.inRate + lhs.outRate
+            let rRate = rhs.inRate + rhs.outRate
+            if lRate != rRate { return lRate > rRate }
+            return "\(lhs.srcID)->\(lhs.dstID)" < "\(rhs.srcID)->\(rhs.dstID)"
+        }
 
         let edges: [FlowEdge] = sortedEdgeValues.enumerated().map { idx, item in
             let total = item.inRate + item.outRate
-            // Logarithmic scaling so small connections stay readable next to multi-MB/s streams
             let weight = logarithmicWeight(rate: total, maxRate: maxRate)
             let direction: FlowDirection = item.outRate > item.inRate * 1.25
                 ? .upload
@@ -330,7 +337,10 @@ public struct FlowGraphLayoutEngine: Sendable {
             if lhs.totalBytesPerSec != rhs.totalBytesPerSec {
                 return lhs.totalBytesPerSec > rhs.totalBytesPerSec
             }
-            return (lhs.listeningPorts.first ?? Int.max) < (rhs.listeningPorts.first ?? Int.max)
+            let lPort = lhs.listeningPorts.first ?? Int.max
+            let rPort = rhs.listeningPorts.first ?? Int.max
+            if lPort != rPort { return lPort < rPort }
+            return lhs.metadata.displayName.localizedCaseInsensitiveCompare(rhs.metadata.displayName) == .orderedAscending
         }
 
         let visibleServices = Array(localServices.prefix(maxSourceNodes))
@@ -351,14 +361,19 @@ public struct FlowGraphLayoutEngine: Sendable {
             let srcID = "src:\(service.id)"
             for conn in service.connections {
                 let bindingTitle: String
-                if conn.local.host == "::1" || conn.proto.isIPv6 && conn.local.isLoopback {
+                let scopeLabel: String
+                if conn.local.host == "::1" || (conn.proto.isIPv6 && conn.local.isLoopback) {
                     bindingTitle = "Loopback IPv6 (::1)"
+                    scopeLabel = "Loopback"
                 } else if conn.local.isLoopback || conn.interfaceName == "lo0" {
                     bindingTitle = "localhost (127.0.0.1)"
+                    scopeLabel = "Loopback"
                 } else if conn.local.isWildcard {
                     bindingTitle = "All Interfaces (*)"
+                    scopeLabel = "All"
                 } else {
                     bindingTitle = "LAN (\(conn.local.host))"
+                    scopeLabel = "LAN"
                 }
 
                 let dstID = "dst:\(bindingTitle)"
@@ -370,7 +385,9 @@ public struct FlowGraphLayoutEngine: Sendable {
                 bindings[dstID] = bucket
 
                 let key = "\(srcID)->\(dstID)"
-                let label = conn.state == .established ? "ESTABLISHED" : "TCP · Loopback"
+                let label = conn.state == .established
+                    ? "ESTABLISHED"
+                    : "\(conn.proto.displayName) · \(scopeLabel)"
                 var existing = edgeMap[key] ?? (srcID, dstID, 0, 0, 0, label)
                 existing.inRate += conn.bytesInPerSec
                 existing.outRate += conn.bytesOutPerSec
@@ -382,11 +399,14 @@ public struct FlowGraphLayoutEngine: Sendable {
             }
         }
 
-        let sortedBindings = bindings.values.sorted {
-            if $0.serviceIDs.count != $1.serviceIDs.count {
-                return $0.serviceIDs.count > $1.serviceIDs.count
+        let sortedBindings = bindings.values.sorted { lhs, rhs in
+            if lhs.serviceIDs.count != rhs.serviceIDs.count {
+                return lhs.serviceIDs.count > rhs.serviceIDs.count
             }
-            return ($0.bytesIn + $0.bytesOut) > ($1.bytesIn + $1.bytesOut)
+            let lRate = lhs.bytesIn + lhs.bytesOut
+            let rRate = rhs.bytesIn + rhs.bytesOut
+            if lRate != rRate { return lRate > rRate }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
 
         let sourceNodes: [FlowNode] = visibleServices.enumerated().map { idx, svc in
@@ -435,13 +455,18 @@ public struct FlowGraphLayoutEngine: Sendable {
                 connectionCount: bucket.connections.count,
                 isListening: true,
                 normalizedY: ny,
-                relatedProcessIDs: Array(bucket.serviceIDs),
+                relatedProcessIDs: Array(bucket.serviceIDs).sorted(),
                 relatedConnections: bucket.connections
             )
         }
 
         let maxRate = max(1024.0, edgeMap.values.map { $0.inRate + $0.outRate }.max() ?? 1024.0)
-        let sortedEdges = edgeMap.values.sorted { ($0.inRate + $0.outRate) > ($1.inRate + $1.outRate) }
+        let sortedEdges = edgeMap.values.sorted { lhs, rhs in
+            let lRate = lhs.inRate + lhs.outRate
+            let rRate = rhs.inRate + rhs.outRate
+            if lRate != rRate { return lRate > rRate }
+            return "\(lhs.srcID)->\(lhs.dstID)" < "\(rhs.srcID)->\(rhs.dstID)"
+        }
 
         let edges: [FlowEdge] = sortedEdges.enumerated().map { idx, item in
             let total = item.inRate + item.outRate

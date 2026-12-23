@@ -48,18 +48,20 @@ private final class NetTopProcessRunner: @unchecked Sendable {
     private let onSnapshot: @Sendable (NetworkSnapshot) -> Void
 
     private let queue = DispatchQueue(label: "dev.avadlapatla.FlowLens.nettop", qos: .utility)
-    private let parser = NetTopParser(skipFirstSampleDeltas: true)
+    private var parser = NetTopParser(skipFirstSampleDeltas: true)
 
     private var process: Process?
     private var stdoutPipe: Pipe?
     private var lineBuffer = Data()
     private var isStopped = false
+    private var idleFlushWorkItem: DispatchWorkItem?
 
-    // Running session cumulative totals keyed by process group ID & socket ID
+    // Running session cumulative totals, pruned every frame so closed ephemeral sockets never leak
     private var sessionSocketIn: [String: UInt64] = [:]
     private var sessionSocketOut: [String: UInt64] = [:]
     private var sessionGroupIn: [String: UInt64] = [:]
     private var sessionGroupOut: [String: UInt64] = [:]
+    private let maxTrackedGroups = 512
 
     init(
         intervalSeconds: TimeInterval,
@@ -83,17 +85,34 @@ private final class NetTopProcessRunner: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.isStopped = true
-            self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
-            if let proc = self.process, proc.isRunning {
+            self.idleFlushWorkItem?.cancel()
+            self.idleFlushWorkItem = nil
+            self.teardownCurrentProcess()
+        }
+    }
+
+    private func teardownCurrentProcess() {
+        if let pipe = stdoutPipe {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
+        }
+        if let proc = process {
+            proc.terminationHandler = nil
+            if proc.isRunning {
                 proc.terminate()
             }
-            self.process = nil
-            self.stdoutPipe = nil
         }
+        process = nil
+        stdoutPipe = nil
     }
 
     private func spawnProcess() {
         guard !isStopped else { return }
+        teardownCurrentProcess()
+
+        // Reset parser and line buffer on every spawn so sample #1 cumulative totals are zeroed cleanly
+        parser = NetTopParser(skipFirstSampleDeltas: true)
+        lineBuffer.removeAll(keepingCapacity: true)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
@@ -135,27 +154,66 @@ private final class NetTopProcessRunner: @unchecked Sendable {
             self.process = proc
             self.stdoutPipe = pipe
         } catch {
-            // Silently retry if nettop failed to spawn
+            try? pipe.fileHandleForReading.close()
             queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.spawnProcess()
+                guard let self, !self.isStopped else { return }
+                self.spawnProcess()
             }
         }
     }
 
     private func consume(data: Data) {
+        guard !isStopped else { return }
         lineBuffer.append(data)
-        let newline = UInt8(ascii: "\n")
 
-        while let range = lineBuffer.firstRange(of: Data([newline])) {
-            let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<range.lowerBound)
-            lineBuffer.removeSubrange(lineBuffer.startIndex..<range.upperBound)
+        // Single-pass O(N) scan using a cursor instead of shifting Data on every line
+        let newline: UInt8 = 0x0A
+        var cursor = lineBuffer.startIndex
+        var emittedDuringChunk = false
 
-            if let line = String(data: lineData, encoding: .utf8),
+        while cursor < lineBuffer.endIndex,
+              let newlineIndex = lineBuffer[cursor...].firstIndex(of: newline) {
+            let lineSlice = lineBuffer[cursor..<newlineIndex]
+            cursor = lineBuffer.index(after: newlineIndex)
+
+            if let line = String(data: lineSlice, encoding: .utf8),
                let rawSample = parser.ingest(line: line) {
-                let snapshot = enrich(sample: rawSample)
-                onSnapshot(snapshot)
+                emit(sample: rawSample)
+                emittedDuringChunk = true
             }
         }
+
+        if cursor > lineBuffer.startIndex {
+            lineBuffer.removeSubrange(lineBuffer.startIndex..<cursor)
+        }
+
+        // Guard against runaway partial lines
+        if lineBuffer.count > 1_048_576 {
+            lineBuffer.removeAll(keepingCapacity: true)
+        }
+
+        // Flush completed nettop frame shortly after burst finishes so display isn't 1 full interval behind
+        if emittedDuringChunk {
+            idleFlushWorkItem?.cancel()
+        }
+        scheduleIdleFlush()
+    }
+
+    private func scheduleIdleFlush() {
+        idleFlushWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.isStopped else { return }
+            if let flushed = self.parser.flush() {
+                self.emit(sample: flushed)
+            }
+        }
+        idleFlushWorkItem = item
+        queue.asyncAfter(deadline: .now() + 0.18, execute: item)
+    }
+
+    private func emit(sample: RawNetTopSample) {
+        let snapshot = enrich(sample: sample)
+        onSnapshot(snapshot)
     }
 
     private func enrich(sample: RawNetTopSample) -> NetworkSnapshot {
@@ -168,6 +226,7 @@ private final class NetTopProcessRunner: @unchecked Sendable {
         }
 
         var groups: [String: GroupBucket] = [:]
+        var activeSocketIDs = Set<String>()
         var totalInPerSec = 0.0
         var totalOutPerSec = 0.0
 
@@ -188,6 +247,8 @@ private final class NetTopProcessRunner: @unchecked Sendable {
 
             for rawSock in rawProc.sockets {
                 let sockID = "\(rawProc.pid)-\(rawSock.proto.rawValue)-\(rawSock.local.formatted)-\(rawSock.remote.formatted)"
+                activeSocketIDs.insert(sockID)
+
                 sessionSocketIn[sockID, default: 0] &+= rawSock.deltaBytesIn
                 sessionSocketOut[sockID, default: 0] &+= rawSock.deltaBytesOut
 
@@ -223,7 +284,6 @@ private final class NetTopProcessRunner: @unchecked Sendable {
                 existing.bytesInPerSec += procInRate
                 existing.bytesOutPerSec += procOutRate
                 existing.connections.append(contentsOf: enrichedSockets)
-                // Prefer GUI bundle metadata when merging helper processes into parent app
                 if existing.metadata.bundleIdentifier == nil && meta.bundleIdentifier != nil {
                     existing.metadata = meta
                 }
@@ -239,6 +299,17 @@ private final class NetTopProcessRunner: @unchecked Sendable {
             }
         }
 
+        // Prune closed ephemeral sockets to keep memory bounded
+        if sessionSocketIn.count > activeSocketIDs.count + 64 {
+            sessionSocketIn = sessionSocketIn.filter { activeSocketIDs.contains($0.key) }
+            sessionSocketOut = sessionSocketOut.filter { activeSocketIDs.contains($0.key) }
+        }
+        if sessionGroupIn.count > maxTrackedGroups {
+            let activeGroups = Set(groups.keys)
+            sessionGroupIn = sessionGroupIn.filter { activeGroups.contains($0.key) }
+            sessionGroupOut = sessionGroupOut.filter { activeGroups.contains($0.key) }
+        }
+
         let summaries: [ProcessTrafficSummary] = groups.map { key, bucket in
             ProcessTrafficSummary(
                 id: key,
@@ -248,7 +319,12 @@ private final class NetTopProcessRunner: @unchecked Sendable {
                 bytesOutPerSec: bucket.bytesOutPerSec,
                 totalBytesIn: sessionGroupIn[key, default: 0],
                 totalBytesOut: sessionGroupOut[key, default: 0],
-                connections: bucket.connections.sorted { $0.totalBytesPerSec > $1.totalBytesPerSec }
+                connections: bucket.connections.sorted {
+                    if $0.totalBytesPerSec != $1.totalBytesPerSec {
+                        return $0.totalBytesPerSec > $1.totalBytesPerSec
+                    }
+                    return $0.id < $1.id
+                }
             )
         }.sorted { lhs, rhs in
             if lhs.totalBytesPerSec != rhs.totalBytesPerSec {

@@ -7,23 +7,14 @@ import UniformTypeIdentifiers
 @MainActor
 @Observable
 final class FlowLensStore {
-    // Primary user controls (Equatable stored properties for narrow observation)
-    var viewMode: ViewMode = .flow {
-        didSet {
-            guard viewMode != oldValue else { return }
-            selectedNodeID = nil
-            focusedNodeID = nil
-            explanation = nil
-            recomputeDerivedGraph()
-        }
-    }
-
-    var filterPreset: FilterPreset = .activeOnly {
-        didSet {
-            guard filterPreset != oldValue else { return }
-            recomputeDerivedGraph()
-        }
-    }
+    // Primary user controls (mutated via intent methods to avoid cascading didSet recomputations)
+    private(set) var viewMode: ViewMode = .flow
+    private(set) var filterPreset: FilterPreset = .activeOnly
+    private(set) var isMockMode: Bool = false
+    private(set) var isPaused: Bool = false
+    private(set) var selectedNodeID: String?
+    private(set) var focusedNodeID: String?
+    private(set) var scrubIndex: Int?
 
     var searchText: String = "" {
         didSet {
@@ -32,49 +23,22 @@ final class FlowLensStore {
         }
     }
 
-    var isMockMode: Bool = false {
-        didSet {
-            guard isMockMode != oldValue else { return }
-            restartStream()
+    /// KeyPath-bindable projection for `TimelineScrubberView`'s Slider.
+    var scrubPosition: Double {
+        get {
+            let maxIdx = max(0, snapshotHistory.count - 1)
+            return Double(min(max(0, scrubIndex ?? maxIdx), maxIdx))
         }
-    }
-
-    var isPaused: Bool = false {
-        didSet {
-            guard isPaused != oldValue else { return }
-            if !isPaused {
-                scrubIndex = nil
-                recomputeDerivedGraph()
-            } else if !snapshotHistory.isEmpty {
-                scrubIndex = snapshotHistory.count - 1
-            }
-        }
-    }
-
-    var selectedNodeID: String? {
-        didSet {
-            guard selectedNodeID != oldValue else { return }
-            explanation = nil
-            explanationTask?.cancel()
-            recomputeSelectionState()
-        }
-    }
-
-    var focusedNodeID: String? {
-        didSet {
-            guard focusedNodeID != oldValue else { return }
+        set {
+            let maxIdx = max(0, snapshotHistory.count - 1)
+            let clamped = min(max(0, Int(newValue.rounded())), maxIdx)
+            guard scrubIndex != clamped else { return }
+            scrubIndex = clamped
             recomputeDerivedGraph()
         }
     }
 
-    var scrubIndex: Int? {
-        didSet {
-            guard scrubIndex != oldValue else { return }
-            recomputeDerivedGraph()
-        }
-    }
-
-    // Cached derived state (prevents transitive collection invalidations)
+    // Cached derived state (narrow Equatable properties for minimal SwiftUI invalidation)
     private(set) var currentSnapshot: NetworkSnapshot = NetworkSnapshot(
         processes: [],
         totalBytesInPerSec: 0,
@@ -88,6 +52,13 @@ final class FlowLensStore {
     private(set) var selectedProcess: ProcessTrafficSummary?
     private(set) var topActiveProcesses: [ProcessTrafficSummary] = []
 
+    // Narrow formatted strings for toolbar & menu bar status items
+    private(set) var menuBarRateText: String = ""
+    private(set) var displayedInRateText: String = "0 B/s"
+    private(set) var displayedOutRateText: String = "0 B/s"
+    private(set) var displayedListeningCount: Int = 0
+    private(set) var displayedTimestamp: Date = Date()
+
     // Explainer state
     private(set) var explanation: ProcessExplanation?
     private(set) var isExplaining: Bool = false
@@ -98,9 +69,19 @@ final class FlowLensStore {
     private let layoutEngine = FlowGraphLayoutEngine(maxSourceNodes: 7, maxDestinationNodes: 6)
     private let explainerService = ProcessExplainerService()
     private let maxHistoryCount = 120
+    private let maxTrackedProcessHistories = 128
+
     private var streamTask: Task<Void, Never>?
     private var explanationTask: Task<Void, Never>?
+    private var bannerTask: Task<Void, Never>?
     private var perProcessHistory: [String: [ThroughputPoint]] = [:]
+
+    private static let exportFilenameFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
 
     init(startInMockMode: Bool = false) {
         self.isMockMode = startInMockMode
@@ -121,31 +102,71 @@ final class FlowLensStore {
     func stop() {
         streamTask?.cancel()
         streamTask = nil
-        explanationTask?.cancel()
-        explanationTask = nil
-        isExplaining = false
+        cancelExplanation()
+        bannerTask?.cancel()
+        bannerTask = nil
     }
 
-    func togglePause() {
-        isPaused.toggle()
+    func setViewMode(_ mode: ViewMode) {
+        guard viewMode != mode else { return }
+        viewMode = mode
+        selectedNodeID = nil
+        focusedNodeID = nil
+        cancelExplanation()
+        recomputeDerivedGraph()
     }
 
     func toggleMode() {
-        viewMode = (viewMode == .flow) ? .localPorts : .flow
+        setViewMode(viewMode == .flow ? .localPorts : .flow)
+    }
+
+    func setFilterPreset(_ preset: FilterPreset) {
+        guard filterPreset != preset else { return }
+        filterPreset = preset
+        recomputeDerivedGraph()
+    }
+
+    func setMockMode(_ enabled: Bool) {
+        guard isMockMode != enabled else { return }
+        isMockMode = enabled
+        restartStream()
+    }
+
+    func toggleMockMode() {
+        setMockMode(!isMockMode)
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
+        if !paused {
+            scrubIndex = nil
+        } else if !snapshotHistory.isEmpty {
+            scrubIndex = snapshotHistory.count - 1
+        }
+        recomputeDerivedGraph()
+    }
+
+    func togglePause() {
+        setPaused(!isPaused)
     }
 
     func selectNode(_ id: String?) {
         if selectedNodeID == id {
-            // Clicking an already-selected node toggles Focus Mode
             focusedNodeID = (focusedNodeID == id) ? nil : id
+            recomputeDerivedGraph()
         } else {
             selectedNodeID = id
             focusedNodeID = id
+            cancelExplanation()
+            recomputeDerivedGraph()
         }
     }
 
     func clearFocus() {
+        guard focusedNodeID != nil else { return }
         focusedNodeID = nil
+        recomputeDerivedGraph()
     }
 
     func requestExplanation() {
@@ -179,9 +200,7 @@ final class FlowLensStore {
         let snapshot = displayedSnapshot
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = formatter.string(from: snapshot.timestamp)
+        let stamp = Self.exportFilenameFormatter.string(from: snapshot.timestamp)
 
         switch format {
         case .json:
@@ -192,26 +211,38 @@ final class FlowLensStore {
             panel.nameFieldStringValue = "flowlens-snapshot-\(stamp).csv"
         }
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        do {
-            switch format {
-            case .json:
-                let data = try SnapshotExporter.exportJSON(snapshot)
-                try data.write(to: url, options: .atomic)
-            case .csv:
-                let csv = SnapshotExporter.exportCSV(snapshot)
-                try csv.write(to: url, atomically: true, encoding: .utf8)
+        // Async non-blocking save panel so MainActor & MenuBarExtra stay responsive
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    switch format {
+                    case .json:
+                        let data = try SnapshotExporter.exportJSON(snapshot)
+                        try data.write(to: url, options: .atomic)
+                    case .csv:
+                        let csv = SnapshotExporter.exportCSV(snapshot)
+                        try csv.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                    self.showTransientBanner("Exported \(url.lastPathComponent)")
+                } catch {
+                    self.showTransientBanner("Export failed: \(error.localizedDescription)")
+                }
             }
-            showTransientBanner("Exported \(url.lastPathComponent)")
-        } catch {
-            showTransientBanner("Export failed: \(error.localizedDescription)")
         }
     }
 
     enum ExportFormat {
         case json
         case csv
+    }
+
+    private func cancelExplanation() {
+        explanationTask?.cancel()
+        explanationTask = nil
+        explanation = nil
+        isExplaining = false
     }
 
     private func restartStream() {
@@ -222,7 +253,7 @@ final class FlowLensStore {
         selectedNodeID = nil
         focusedNodeID = nil
         scrubIndex = nil
-        explanation = nil
+        cancelExplanation()
 
         let service: any NetworkStreamProtocol = isMockMode
             ? MockNetworkStreamService(intervalSeconds: 1.5)
@@ -237,7 +268,6 @@ final class FlowLensStore {
     }
 
     private func ingest(_ snapshot: NetworkSnapshot) {
-        // Record history even while paused? Freeze display & ring buffer while paused so spikes stay intact.
         guard !isPaused else { return }
 
         currentSnapshot = snapshot
@@ -245,6 +275,11 @@ final class FlowLensStore {
         if snapshotHistory.count > maxHistoryCount {
             snapshotHistory.removeFirst(snapshotHistory.count - maxHistoryCount)
         }
+
+        let totalRate = snapshot.totalBytesInPerSec + snapshot.totalBytesOutPerSec
+        menuBarRateText = totalRate >= 1024
+            ? ByteRateFormatter.formatRate(snapshot.totalBytesInPerSec)
+            : ""
 
         let point = ThroughputPoint(
             timestamp: snapshot.timestamp,
@@ -256,7 +291,9 @@ final class FlowLensStore {
             globalSparkline.removeFirst(globalSparkline.count - 40)
         }
 
+        var activeProcessIDs = Set<String>()
         for proc in snapshot.processes {
+            activeProcessIDs.insert(proc.id)
             var list = perProcessHistory[proc.id, default: []]
             list.append(
                 ThroughputPoint(
@@ -271,6 +308,11 @@ final class FlowLensStore {
             perProcessHistory[proc.id] = list
         }
 
+        // Bound per-process history map so exited processes do not leak memory
+        if perProcessHistory.count > maxTrackedProcessHistories {
+            perProcessHistory = perProcessHistory.filter { activeProcessIDs.contains($0.key) }
+        }
+
         topActiveProcesses = Array(
             snapshot.processes
                 .filter { $0.totalBytesPerSec > 0 }
@@ -282,6 +324,11 @@ final class FlowLensStore {
 
     private func recomputeDerivedGraph() {
         let snap = displayedSnapshot
+        displayedInRateText = ByteRateFormatter.formatRate(snap.totalBytesInPerSec)
+        displayedOutRateText = ByteRateFormatter.formatRate(snap.totalBytesOutPerSec)
+        displayedListeningCount = snap.listeningServiceCount
+        displayedTimestamp = snap.timestamp
+
         let built = layoutEngine.buildGraph(
             from: snap,
             mode: viewMode,
@@ -291,12 +338,10 @@ final class FlowLensStore {
         )
         graph = built
 
-        // Auto-select the top source node on first arrival so the Inspector feels alive immediately
         if selectedNodeID == nil, let first = built.sourceNodes.first {
             selectedNodeID = first.id
-        } else {
-            recomputeSelectionState()
         }
+        recomputeSelectionState()
     }
 
     private func recomputeSelectionState() {
@@ -314,8 +359,10 @@ final class FlowLensStore {
 
     private func showTransientBanner(_ message: String) {
         exportMessage = message
-        Task { [weak self] in
+        bannerTask?.cancel()
+        bannerTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
             if self?.exportMessage == message {
                 self?.exportMessage = nil
             }

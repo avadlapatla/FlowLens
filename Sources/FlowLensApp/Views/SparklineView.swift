@@ -5,11 +5,15 @@ struct SparklineView: View {
     let points: [ThroughputPoint]
     var height: CGFloat = 78
 
+    private static let emptyFallbackPoints: [ThroughputPoint] = [
+        ThroughputPoint(bytesInPerSec: 0, bytesOutPerSec: 0),
+        ThroughputPoint(bytesInPerSec: 0, bytesOutPerSec: 0)
+    ]
+
     var body: some View {
         Canvas { context, size in
             let rect = CGRect(origin: .zero, size: size)
 
-            // Subtle horizontal reference grid
             let gridColor = Color.white.opacity(0.06)
             for step in 1...3 {
                 let y = rect.height * CGFloat(step) / 4.0
@@ -19,7 +23,7 @@ struct SparklineView: View {
                 context.stroke(gridPath, with: .color(gridColor), lineWidth: 0.75)
             }
 
-            let samples = points.count >= 2 ? points : fallbackSamples
+            let samples = points.count >= 2 ? points : Self.emptyFallbackPoints
             let maxVal = max(
                 1024.0,
                 samples.map { max($0.bytesInPerSec, $0.bytesOutPerSec) }.max() ?? 1024.0
@@ -45,13 +49,14 @@ struct SparklineView: View {
         }
         .frame(height: height)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Throughput history chart")
+        .accessibilityValue(accessibilitySummary)
     }
 
-    private var fallbackSamples: [ThroughputPoint] {
-        [
-            ThroughputPoint(bytesInPerSec: 0, bytesOutPerSec: 0),
-            ThroughputPoint(bytesInPerSec: 0, bytesOutPerSec: 0)
-        ]
+    private var accessibilitySummary: String {
+        guard let latest = points.last else { return "No traffic recorded" }
+        return "Download \(ByteRateFormatter.formatRate(latest.bytesInPerSec)), upload \(ByteRateFormatter.formatRate(latest.bytesOutPerSec))"
     }
 
     private func drawSeries(
@@ -98,20 +103,17 @@ struct SparklineView: View {
             )
         )
 
-        // Soft glow underlay
         context.stroke(
             linePath,
             with: .color(strokeColor.opacity(0.35)),
             style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round)
         )
-        // Crisp main line
         context.stroke(
             linePath,
             with: .color(strokeColor),
             style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
         )
 
-        // Glowing tip dot
         if let last = pts.last {
             let dotRect = CGRect(x: last.x - 3, y: last.y - 3, width: 6, height: 6)
             context.fill(Path(ellipseIn: dotRect), with: .color(strokeColor))
